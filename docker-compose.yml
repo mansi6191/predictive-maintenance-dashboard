@@ -1,0 +1,74 @@
+name: predictive-maintenance
+
+x-app: &app
+  build: .
+  image: pdm:latest
+
+services:
+  # one-shot job: simulate history, train, write models/model.joblib + metrics.json
+  trainer:
+    <<: *app
+    command: ["python", "-m", "pdm.train", "--out", "/models"]
+    volumes:
+      - models:/models
+
+  # model serving + alerting; single worker because machine state is held in memory
+  api:
+    <<: *app
+    command: ["uvicorn", "pdm.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      trainer:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    environment:
+      ALERT_THRESHOLD: ${ALERT_THRESHOLD:-0.7}
+      ALERT_CONSECUTIVE: ${ALERT_CONSECUTIVE:-3}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://webhook-sink:9000/alert}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      EMAIL_FROM: ${EMAIL_FROM:-pdm-alerts@localhost}
+      EMAIL_TO: ${EMAIL_TO:-}
+    volumes:
+      - models:/models:ro
+      - alert-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  # simulated sensor stream (replace with a Kafka consumer for real data)
+  simulator:
+    <<: *app
+    command: ["python", "-m", "pdm.stream", "--api", "http://api:8000", "--machines", "5", "--tick-seconds", "1"]
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  dashboard:
+    <<: *app
+    command: ["streamlit", "run", "pdm/dashboard.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true", "--browser.gatherUsageStats=false"]
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    restart: unless-stopped
+
+  # demo webhook receiver: `docker compose logs -f webhook-sink` shows alerts as they fire
+  webhook-sink:
+    <<: *app
+    command: ["python", "-m", "pdm.webhook_sink", "--port", "9000"]
+    restart: unless-stopped
+
+volumes:
+  models:
+  alert-data:
